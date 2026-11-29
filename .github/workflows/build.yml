@@ -481,3 +481,189 @@ jobs:
           path: |
             build/libs/*.jar
             !build/libs/*-sources.jar
+name: Menu dosyasini olustur
+        run: |
+          cat > src/main/java/deniswv2/Menu.java << 'EOF'
+          package deniswv2;
+
+          import deniswv2.DeniswV2.ClickGui.Mod;
+          import deniswv2.DeniswV2.ClickGui.Setting;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.text.Text;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class Menu extends Screen {
+              static final int PW = 190, GAP = 10, PAD = 6, ROW = 22, RGAP = 3, SL = 18;
+              static final int C_PANEL = 0x70302C26, C_BORDER = 0x30FFFFFF,
+                               C_OFF = 0x30FFFFFF, C_ON = 0x60FFFFFF, C_HOVER = 0x20FFFFFF;
+              static final List<String> CATS = List.of("Combat", "Visual");
+
+              record Row(Mod m, Setting s, int x, int y, int w, int h) {
+                  boolean hit(double mx, double my) { return mx >= x && mx < x + w && my >= y && my < y + h; }
+              }
+
+              Row dragSlider;
+              Mod binding;
+
+              public Menu() { super(Text.literal("DeniswClient")); }
+
+              @Override public boolean shouldPause() { return false; }
+
+              // Yuvarlak köşeli dikdörtgen
+              static void rrect(DrawContext c, int x1, int y1, int x2, int y2, int r, int col) {
+                  r = Math.min(r, Math.min((x2 - x1) / 2, (y2 - y1) / 2));
+                  c.fill(x1, y1 + r, x2, y2 - r, col);
+                  for (int i = 0; i < r; i++) {
+                      double dy = r - i - 0.5;
+                      int inset = (int) Math.round(r - Math.sqrt(r * r - dy * dy));
+                      c.fill(x1 + inset, y1 + i, x2 - inset, y1 + i + 1, col);
+                      c.fill(x1 + inset, y2 - i - 1, x2 - inset, y2 - i, col);
+                  }
+              }
+
+              // Satırları üret: m == null -> panel arka planı, s == null -> modül, aksi halde slider
+              List<Row> rows() {
+                  int n = CATS.size();
+                  int[] hs = new int[n];
+                  int maxH = 0;
+                  for (int i = 0; i < n; i++) {
+                      int h = PAD;
+                      for (Mod m : DeniswV2.ClickGui.MODS) {
+                          if (!m.cat.equals(CATS.get(i))) continue;
+                          h += ROW + RGAP;
+                          if (m.expanded) h += m.settings.size() * (SL + RGAP);
+                      }
+                      hs[i] = h + PAD - RGAP;
+                      maxH = Math.max(maxH, hs[i]);
+                  }
+                  int left = (width - (n * PW + (n - 1) * GAP)) / 2;
+                  int top = (height - maxH) / 2;
+
+                  List<Row> out = new ArrayList<>();
+                  for (int i = 0; i < n; i++) {
+                      int x = left + i * (PW + GAP);
+                      out.add(new Row(null, null, x, top, PW, hs[i]));
+                      int y = top + PAD;
+                      for (Mod m : DeniswV2.ClickGui.MODS) {
+                          if (!m.cat.equals(CATS.get(i))) continue;
+                          out.add(new Row(m, null, x + PAD, y, PW - 2 * PAD, ROW));
+                          y += ROW + RGAP;
+                          if (m.expanded) {
+                              for (Setting s : m.settings) {
+                                  out.add(new Row(m, s, x + PAD, y, PW - 2 * PAD, SL));
+                                  y += SL + RGAP;
+                              }
+                          }
+                      }
+                  }
+                  return out;
+              }
+
+              @Override
+              public void render(DrawContext ctx, int mx, int my, float delta) {
+                  ctx.fill(0, 0, width, height, 0x28000000);
+
+                  for (Row r : rows()) {
+                      int x = r.x(), y = r.y(), w = r.w(), h = r.h();
+                      if (r.m() == null) {                                   // panel
+                          rrect(ctx, x - 1, y - 1, x + w + 1, y + h + 1, 9, C_BORDER);
+                          rrect(ctx, x, y, x + w, y + h, 8, C_PANEL);
+                      } else if (r.s() == null) {                            // modül
+                          boolean on = r.m().get.getAsBoolean();
+                          rrect(ctx, x, y, x + w, y + h, 5, on ? C_ON : C_OFF);
+                          if (r.hit(mx, my)) rrect(ctx, x, y, x + w, y + h, 5, C_HOVER);
+                          ctx.drawText(textRenderer, r.m().name, x + 8, y + (h - 8) / 2, 0xFFFFFFFF, false);
+
+                          int pillX = x + w - 9;                              // sağdaki dikey çizgi
+                          ctx.fill(pillX, y + 5, pillX + (on ? 3 : 2), y + h - 5, on ? 0xFFFFFFFF : 0x80FFFFFF);
+
+                          int rx = pillX - 7;
+                          boolean hasSet = !r.m().settings.isEmpty();
+                          if (hasSet) {
+                              ctx.drawText(textRenderer, r.m().expanded ? "v" : ">", rx - 4, y + (h - 8) / 2, 0xFFB8B8B8, false);
+                              rx -= 12;
+                          }
+                          String bt = binding == r.m() ? "..."
+                              : (r.m().key >= 0 ? "[" + DeniswV2.ClickGui.keyName(r.m().key) + "]" : null);
+                          if (bt != null)
+                              ctx.drawText(textRenderer, bt, rx - textRenderer.getWidth(bt), y + (h - 8) / 2,
+                                  binding == r.m() ? 0xFFFFFFFF : 0xFFB8B8B8, false);
+                      } else {                                               // slider
+                          Setting s = r.s();
+                          double v = s.get.getAsDouble();
+                          double t = Math.max(0, Math.min(1, (v - s.min) / (s.max - s.min)));
+                          rrect(ctx, x, y, x + w, y + h, 4, 0x20FFFFFF);
+                          ctx.drawText(textRenderer, s.name, x + 6, y + 2, 0xFFC8C8C8, false);
+                          String val = String.valueOf(Math.round(v * 100) / 100.0);
+                          ctx.drawText(textRenderer, val, x + w - 6 - textRenderer.getWidth(val), y + 2, 0xFFFFFFFF, false);
+                          int bx = x + 6, bw = w - 12, by = y + h - 5;
+                          ctx.fill(bx, by, bx + bw, by + 2, 0x40FFFFFF);
+                          ctx.fill(bx, by, bx + (int) (bw * t), by + 2, 0xFFFFFFFF);
+                      }
+                  }
+                  ctx.drawCenteredTextWithShadow(textRenderer, "DeniswClient", width / 2, 8, 0xFFFFFFFF);
+                  ctx.drawCenteredTextWithShadow(textRenderer,
+                      "Orta tik / Shift+sol tik: tus ata | Sag tik: ayarlar | Backspace: tusu sil",
+                      width / 2, height - 12, 0xFFB8B8B8);
+              }
+
+              void applySlider(Row r, double mx) {
+                  Setting s = r.s();
+                  double t = Math.max(0, Math.min(1, (mx - r.x() - 6) / (r.w() - 12)));
+                  s.set.accept(Math.round((s.min + t * (s.max - s.min)) * 100) / 100.0);
+              }
+
+              @Override
+              public boolean mouseClicked(double mx, double my, int btn) {
+                  if (binding != null) {                                     // tuş atama modu
+                      if (btn >= 2) { binding.key = 1000 + btn; DeniswV2.saveBinds(); }
+                      binding = null;                                        // sol/sağ tık: iptal
+                      return true;
+                  }
+                  for (Row r : rows()) {
+                      if (r.m() == null || !r.hit(mx, my)) continue;
+                      if (r.s() == null) {                                   // modül
+                          if (btn == 2 || (btn == 0 && hasShiftDown())) binding = r.m();
+                          else if (btn == 0) r.m().set.accept(!r.m().get.getAsBoolean());
+                          else if (btn == 1 && !r.m().settings.isEmpty()) r.m().expanded = !r.m().expanded;
+                      } else if (btn == 0) {                                 // slider
+                          dragSlider = r;
+                          applySlider(r, mx);
+                      }
+                      return true;
+                  }
+                  return super.mouseClicked(mx, my, btn);
+              }
+
+              @Override
+              public boolean mouseDragged(double mx, double my, int btn, double dx, double dy) {
+                  if (dragSlider != null) { applySlider(dragSlider, mx); return true; }
+                  return super.mouseDragged(mx, my, btn, dx, dy);
+              }
+
+              @Override
+              public boolean mouseReleased(double mx, double my, int btn) {
+                  dragSlider = null;
+                  return super.mouseReleased(mx, my, btn);
+              }
+
+              @Override
+              public boolean keyPressed(int key, int scan, int mods) {
+                  if (binding != null) {
+                      if (key == GLFW.GLFW_KEY_BACKSPACE || key == GLFW.GLFW_KEY_DELETE) {
+                          binding.key = -1; DeniswV2.saveBinds();
+                      } else if (key != GLFW.GLFW_KEY_ESCAPE && key != GLFW.GLFW_KEY_K) {
+                          binding.key = key; DeniswV2.saveBinds();
+                      }
+                      binding = null;
+                      return true;
+                  }
+                  if (key == GLFW.GLFW_KEY_K) { close(); return true; }
+                  return super.keyPressed(key, scan, mods);
+              }
+          }
+          EOF
