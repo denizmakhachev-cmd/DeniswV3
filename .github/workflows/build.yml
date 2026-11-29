@@ -36,7 +36,7 @@ jobs:
           loader_version=0.15.11
           fabric_version=0.92.2+1.20.1
 
-          mod_version=1.0.0
+          mod_version=1.7.7
           maven_group=deniswv3
           archives_base_name=deniswv3
           EOF
