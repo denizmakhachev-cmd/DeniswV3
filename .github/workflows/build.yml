@@ -1,0 +1,483 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p src/main/java/deniswv3 src/main/resources
+          cat > settings.gradle << 'EOF'
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'deniswv3'
+          EOF
+          cat > gradle.properties << 'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.20.1
+          yarn_mappings=1.20.1+build.10
+          loader_version=0.15.11
+          fabric_version=0.92.2+1.20.1
+
+          mod_version=1.0.0
+          maven_group=deniswv3
+          archives_base_name=deniswv3
+          EOF
+          cat > build.gradle << 'EOF'
+          plugins {
+              id 'fabric-loom' version '1.6-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 17
+              it.options.encoding = 'UTF-8'
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+          EOF
+          cat > src/main/resources/fabric.mod.json << 'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "deniswv3",
+            "version": "1.0.0",
+            "name": "deniswV3",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["deniswv3.DeniswV3"]
+            },
+            "depends": {
+              "fabricloader": ">=0.15.0",
+              "fabric-api": "*",
+              "minecraft": "~1.20.1",
+              "java": ">=17"
+            }
+          }
+          EOF
+          cat > src/main/java/deniswv3/DeniswV3.java << 'EOF'
+          package deniswv3;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
+          import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.client.gui.widget.SliderWidget;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.HitResult;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.RaycastContext;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.util.Optional;
+          import java.util.Random;
+          import java.util.function.DoubleConsumer;
+
+          public class DeniswV3 implements ClientModInitializer {
+              static boolean enabled;
+              static double REACH = 3.5;                 // 2-6 blok
+              static double SPEED = 40;                  // dönüş hızı: tick başına maksimum derece
+              static int MODE = 0;                       // 0 Smooth, 1 Legit, 2 Snap
+              static final String[] MODES = {"Smooth", "Legit", "Snap"};
+
+              static final Random RNG = new Random();
+              static PlayerEntity target;
+              static long lastHit, nextDelay, lastFrame, nextWander;
+              static Vec3d wander = Vec3d.ZERO;
+              static double legitSpeed = 1.0;
+              static float accYaw, accPitch;
+
+              KeyBinding kToggle, kMenu;
+
+              @Override
+              public void onInitializeClient() {
+                  // Tuşları Minecraft > Kontroller > "deniswV3" kategorisinden istediğin gibi değiştirebilirsin
+                  kToggle = KeyBindingHelper.registerKeyBinding(
+                      new KeyBinding("key.deniswv3.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_R, "deniswV3"));
+                  kMenu = KeyBindingHelper.registerKeyBinding(
+                      new KeyBinding("key.deniswv3.menu", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_U, "deniswV3"));
+                  ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+                  WorldRenderEvents.START.register(this::aimFrame);
+              }
+
+              // ---------------------------------------------------------------- tick
+              void tick(MinecraftClient mc) {
+                  ClientPlayerEntity p = mc.player;
+                  if (p == null || mc.world == null) return;
+
+                  while (kMenu.wasPressed()) mc.setScreen(new Gui());
+                  while (kToggle.wasPressed()) {
+                      enabled = !enabled;
+                      p.sendMessage(Text.literal("Aura " + (enabled ? "§aON" : "§cOFF")), true);
+                  }
+
+                  target = (enabled && mc.currentScreen == null) ? pickTarget(mc, p) : null;
+                  if (target == null) return;
+
+                  if (MODE == 2) snapTo(p, aimPoint(target, 1f));            // Snap: anında bak
+
+                  long now = System.currentTimeMillis();
+                  if (p.getAttackCooldownProgress(0.5f) < 0.92f) return;     // şarj dolmadan vurma
+                  if (now - lastHit < nextDelay) return;
+                  if (!crosshairOn(mc, p, target)) return;                   // gerçekten hedefe bakıyorsan vur
+
+                  mc.interactionManager.attackEntity(p, target);
+                                  p.swingHand(Hand.MAIN_HAND);
+                  lastHit = now;
+                  nextDelay = MODE == 1 ? 20 + RNG.nextInt(60) : 0;          // Legit: vuruşlar arası küçük rastgele bekleme
+              }
+
+              // Eye -> hitbox'a en yakın nokta mesafesi (saldırı menzili böyle ölçülür)
+              static double hitboxDist(Vec3d eye, PlayerEntity e) {
+                  Box b = e.getBoundingBox();
+                  Vec3d c = new Vec3d(MathHelper.clamp(eye.x, b.minX, b.maxX),
+                                      MathHelper.clamp(eye.y, b.minY, b.maxY),
+                                      MathHelper.clamp(eye.z, b.minZ, b.maxZ));
+                  return eye.distanceTo(c);
+              }
+
+              PlayerEntity pickTarget(MinecraftClient mc, ClientPlayerEntity p) {
+                  Vec3d eye = p.getEyePos();
+                  PlayerEntity best = null;
+                  double bestD = REACH;
+                  for (PlayerEntity e : mc.world.getPlayers()) {
+                      if (e == p || !e.isAlive() || e.isSpectator()) continue;
+                      double d = hitboxDist(eye, e);
+                      if (d <= bestD) { bestD = d; best = e; }
+                  }
+                  return best;
+              }
+
+              // Bakış çizgisi hedefin kutusuna REACH içinde değiyor mu, arada blok var mı?
+              boolean crosshairOn(MinecraftClient mc, ClientPlayerEntity p, PlayerEntity t) {
+                  Vec3d eye = p.getEyePos();
+                  Vec3d end = eye.add(p.getRotationVec(1.0f).multiply(REACH));
+                  Box box = t.getBoundingBox().expand(t.getTargetingMargin());
+                  Optional<Vec3d> hit = box.raycast(eye, end);
+                  if (hit.isEmpty()) return false;
+                  BlockHitResult bh = mc.world.raycast(new RaycastContext(eye, end,
+                      RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
+                  return bh.getType() != HitResult.Type.BLOCK
+                      || eye.squaredDistanceTo(bh.getPos()) > eye.squaredDistanceTo(hit.get());
+              }
+
+              // ---------------------------------------------------------------- rotation
+              static Vec3d aimPoint(PlayerEntity t, float td) {
+                  Vec3d pos = new Vec3d(MathHelper.lerp(td, t.prevX, t.getX()),
+                                        MathHelper.lerp(td, t.prevY, t.getY()),
+                                        MathHelper.lerp(td, t.prevZ, t.getZ()));
+                  Vec3d pt = pos.add(0, t.getHeight() * 0.75, 0);
+                  return MODE == 1 ? pt.add(wander) : pt;
+              }
+
+              static float yawTo(Vec3d to) { return (float) (Math.toDegrees(Math.atan2(to.z, to.x)) - 90.0); }
+              static float pitchTo(Vec3d to) { return (float) -Math.toDegrees(Math.atan2(to.y, Math.hypot(to.x, to.z))); }
+
+              static void snapTo(ClientPlayerEntity p, Vec3d point) {
+                  Vec3d to = point.subtract(p.getEyePos());
+                  float yaw = yawTo(to), pitch = MathHelper.clamp(pitchTo(to), -90f, 90f);
+                  p.setYaw(yaw); p.setPitch(pitch);
+                  p.prevYaw = yaw; p.prevPitch = pitch;
+              }
+
+              // Smooth ve Legit: her render karesinde, kare süresinden bağımsız yumuşak dönüş
+              void aimFrame(WorldRenderContext ctx) {
+                  long nowN = System.nanoTime();
+                  float dt = lastFrame == 0 ? 0.016f : Math.min((nowN - lastFrame) / 1e9f, 0.1f);
+                  lastFrame = nowN;
+
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  ClientPlayerEntity p = mc.player;
+                  PlayerEntity t = target;
+                  if (p == null || t == null || !t.isAlive() || mc.currentScreen != null || MODE == 2) {
+                      accYaw = 0; accPitch = 0;
+                      return;
+                  }
+
+                  long now = System.currentTimeMillis();
+                  if (MODE == 1 && now > nextWander) {            // Legit: nişan noktası ve hız yavaşça değişir
+                      wander = new Vec3d((RNG.nextDouble() - 0.5) * 0.4, (RNG.nextDouble() - 0.5) * 0.5,
+                                         (RNG.nextDouble() - 0.5) * 0.4);
+                      legitSpeed = 0.7 + RNG.nextDouble() * 0.6;
+                      nextWander = now + 250 + RNG.nextInt(350);
+                  }
+
+                  float td = ctx.tickDelta();
+                  Vec3d to = aimPoint(t, td).subtract(p.getCameraPosVec(td));
+                  float yaw = yawTo(to), pitch = pitchTo(to);
+
+                  float steps = dt * 20f;
+                  float smooth = MODE == 1 ? 0.22f : 0.35f;
+                  float k = 1f - (float) Math.pow(1f - smooth, steps);
+                  float maxStep = (float) (SPEED * steps * (MODE == 1 ? legitSpeed : 1.0));
+                  float dyaw = MathHelper.clamp(MathHelper.wrapDegrees(yaw - p.getYaw(td)) * k, -maxStep, maxStep);
+                  float dpitch = MathHelper.clamp((pitch - p.getPitch(td)) * k, -maxStep, maxStep);
+
+                  if (MODE == 1) {                                 // Legit: dönüşü fare hassasiyet adımına yuvarla
+                      float f = (float) (mc.options.getMouseSensitivity().getValue() * 0.6 + 0.2);
+                      float gcd = f * f * f * 8f * 0.15f;
+                      accYaw += dyaw; accPitch += dpitch;
+                      dyaw = Math.round(accYaw / gcd) * gcd;
+                      dpitch = Math.round(accPitch / gcd) * gcd;
+                      accYaw -= dyaw; accPitch -= dpitch;
+                  }
+
+                  float newPitch = MathHelper.clamp(p.getPitch() + dpitch, -90f, 90f);
+                  float realDp = newPitch - p.getPitch();
+                  p.setYaw(p.getYaw() + dyaw);
+                  p.prevYaw += dyaw;
+                  p.setPitch(newPitch);
+                  p.prevPitch += realDp;
+              }
+
+              // ---------------------------------------------------------------- Aim Assist + TriggerBot
+              static boolean aimOn, trigOn;
+              static double AIM_RANGE = 4.5, TRIG_REACH = 3.0, TRIG_DELAY = 300, TRIG_CPS = 10;
+              static float AIM_FOV = 140f, AIM_SMOOTH = 0.25f, AIM_SPEED = 30f, TRIG_CHARGE = 0.95f;
+              static PlayerEntity aimTarget;
+              static long lastFrame2, lastTrigHit;
+
+              // Bu iki tuş başta atanmamış gelir: Ayarlar > Kontroller > "deniswV3" kısmından sen ata
+              static final KeyBinding kAim = KeyBindingHelper.registerKeyBinding(
+                  new KeyBinding("key.deniswv3.aim", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, "deniswV3"));
+              static final KeyBinding kTrig = KeyBindingHelper.registerKeyBinding(
+                  new KeyBinding("key.deniswv3.trigger", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, "deniswV3"));
+
+              static {
+                  ClientTickEvents.END_CLIENT_TICK.register(DeniswV3::tick2);
+                  WorldRenderEvents.START.register(DeniswV3::aimFrame2);
+              }
+
+              static void msg(ClientPlayerEntity p, String name, boolean on) {
+                  p.sendMessage(Text.literal(name + (on ? " §aON" : " §cOFF")), true);
+              }
+
+              static void tick2(MinecraftClient mc) {
+                  ClientPlayerEntity p = mc.player;
+                  if (p == null || mc.world == null) return;
+
+                  while (kAim.wasPressed())  { aimOn = !aimOn;   msg(p, "Aim Assist", aimOn); }
+                  while (kTrig.wasPressed()) { trigOn = !trigOn; msg(p, "TriggerBot", trigOn); }
+
+                  if (mc.currentScreen != null) { aimTarget = null; return; }
+
+                  // Aim assist: sol tık basılıyken hedef seç (dönüş aimFrame2'de, her karede yapılır)
+                  aimTarget = (aimOn && mc.options.attackKey.isPressed())
+                      ? findTarget(mc, p, AIM_RANGE, AIM_FOV) : null;
+
+                  // Trigger bot: crosshair TRIG_REACH içinde bir oyuncunun üstündeyse vur
+                  if (trigOn) {
+                      long now = System.currentTimeMillis();
+                      long interval = (long) Math.max(TRIG_DELAY, 1000.0 / TRIG_CPS);
+                      if (now - lastTrigHit >= interval && p.getAttackCooldownProgress(0.5f) >= TRIG_CHARGE) {
+                          PlayerEntity t = playerInCrosshair(mc, p, TRIG_REACH);
+                          if (t != null) {
+                              mc.interactionManager.attackEntity(p, t);
+                              p.swingHand(Hand.MAIN_HAND);
+                              lastTrigHit = now;
+                              
+                          }
+                      }
+                      }
+              }
+
+              // FOV içindeki, nişana en yakın oyuncu (fov toplam açı)
+              static PlayerEntity findTarget(MinecraftClient mc, ClientPlayerEntity p, double range, float fov) {
+                  PlayerEntity best = null;
+                  float bestAngle = fov / 2f;
+                  for (PlayerEntity e : mc.world.getPlayers()) {
+                      if (e == p || !e.isAlive() || p.distanceTo(e) > range) continue;
+                      Vec3d to = e.getPos().add(0, e.getHeight() * 0.85, 0).subtract(p.getEyePos());
+                      float diff = Math.abs(MathHelper.wrapDegrees(yawTo(to) - p.getYaw()));
+                      if (diff < bestAngle) { bestAngle = diff; best = e; }
+                  }
+                  return best;
+              }
+
+              // Bakış çizgisi üzerinde, reach içinde ve önünde blok olmayan en yakın oyuncu
+              static PlayerEntity playerInCrosshair(MinecraftClient mc, ClientPlayerEntity p, double reach) {
+                  Vec3d eye = p.getEyePos();
+                  Vec3d end = eye.add(p.getRotationVec(1.0f).multiply(reach));
+
+                  double blockDist = Double.MAX_VALUE;
+                  BlockHitResult bh = mc.world.raycast(new RaycastContext(eye, end,
+                      RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
+                  if (bh.getType() == HitResult.Type.BLOCK) blockDist = eye.squaredDistanceTo(bh.getPos());
+
+                  PlayerEntity best = null;
+                  double bestDist = Double.MAX_VALUE;
+                  for (PlayerEntity e : mc.world.getPlayers()) {
+                      if (e == p || !e.isAlive() || e.isSpectator()) continue;
+                      Box box = e.getBoundingBox().expand(e.getTargetingMargin());
+                      Optional<Vec3d> hit = box.raycast(eye, end);
+                      if (hit.isEmpty()) continue;
+                      double d = eye.squaredDistanceTo(hit.get());
+                      if (d < bestDist && d < blockDist) { bestDist = d; best = e; }
+                  }
+                  return best;
+              }
+
+              // Aim assist dönüşü: her render karesinde, interpolasyonlu konumla, FPS'ten bağımsız
+              static void aimFrame2(WorldRenderContext ctx) {
+                  long nowN = System.nanoTime();
+                  float dt = lastFrame2 == 0 ? 0.016f : Math.min((nowN - lastFrame2) / 1e9f, 0.1f);
+                  lastFrame2 = nowN;
+
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  ClientPlayerEntity p = mc.player;
+                  PlayerEntity t = aimTarget;
+                  if (p == null || t == null || !t.isAlive() || mc.currentScreen != null) return;
+
+                  float td = ctx.tickDelta();
+                  Vec3d tp = new Vec3d(MathHelper.lerp(td, t.prevX, t.getX()),
+                                       MathHelper.lerp(td, t.prevY, t.getY()),
+                                       MathHelper.lerp(td, t.prevZ, t.getZ()));
+                  Vec3d to = tp.add(0, t.getHeight() * 0.85, 0).subtract(p.getCameraPosVec(td));
+
+                  float steps = dt * 20f;
+                  float k = 1f - (float) Math.pow(1f - AIM_SMOOTH, steps);
+                  float maxStep = AIM_SPEED * steps;
+                  float dyaw = MathHelper.clamp(
+                      MathHelper.wrapDegrees(yawTo(to) - p.getYaw(td)) * k, -maxStep, maxStep);
+                  float dpitch = MathHelper.clamp((pitchTo(to) - p.getPitch(td)) * k, -maxStep, maxStep);
+
+                  float newPitch = MathHelper.clamp(p.getPitch() + dpitch, -90f, 90f);
+                  float realDp = newPitch - p.getPitch();
+                  p.setYaw(p.getYaw() + dyaw);
+                  p.prevYaw += dyaw;
+                  p.setPitch(newPitch);
+                  p.prevPitch += realDp;
+              }
+
+              // ---------------------------------------------------------------- menü
+              public static class Gui extends Screen {
+                  final int page;     // 0 ana, 1 Aura, 2 Aim Assist, 3 TriggerBot
+
+                  public Gui() { this(0); }
+
+                  Gui(int page) { super(Text.literal("deniswV3")); this.page = page; }
+
+                  @Override public boolean shouldPause() { return false; }
+
+                  static Text label(String name, boolean on) { return Text.literal(name + ": " + (on ? "ON" : "OFF")); }
+
+                  void toggleRow(String name, java.util.function.BooleanSupplier get,
+                                 java.util.function.Consumer<Boolean> set, int pg, int x, int y) {
+                      addDrawableChild(ButtonWidget.builder(label(name, get.getAsBoolean()), b -> {
+                          set.accept(!get.getAsBoolean());
+                          b.setMessage(label(name, get.getAsBoolean()));
+                      }).dimensions(x, y, 160, 20).build());
+                      addDrawableChild(ButtonWidget.builder(Text.literal("..."), b -> client.setScreen(new Gui(pg)))
+                          .dimensions(x + 164, y, 36, 20).build());
+                  }
+
+                  @Override
+                  protected void init() {
+                      int x = width / 2 - 100, y = height / 2 - 60;
+                      if (page == 0) {
+                          toggleRow("Aura", () -> enabled, v -> enabled = v, 1, x, y);
+                          toggleRow("Aim Assist", () -> aimOn, v -> aimOn = v, 2, x, y + 24);
+                          toggleRow("TriggerBot", () -> trigOn, v -> trigOn = v, 3, x, y + 48);
+                          return;
+                      }
+                      if (page == 1) {
+                          addDrawableChild(ButtonWidget.builder(Text.literal("Rotation: " + MODES[MODE]), b -> {
+                              MODE = (MODE + 1) % MODES.length;
+                              b.setMessage(Text.literal("Rotation: " + MODES[MODE]));
+                          }).dimensions(x, y, 200, 20).build());
+                          addDrawableChild(new Slide("Reach", 2, 6, REACH, v -> REACH = v, x, y + 24));
+                          addDrawableChild(new Slide("Speed", 5, 180, SPEED, v -> SPEED = v, x, y + 48));
+                      } else if (page == 2) {
+                          addDrawableChild(new Slide("Aim Range", 1, 10, AIM_RANGE, v -> AIM_RANGE = v, x, y));
+                          addDrawableChild(new Slide("FOV", 10, 360, AIM_FOV, v -> AIM_FOV = (float) v, x, y + 24));
+                          addDrawableChild(new Slide("Smooth", 0.05, 1, AIM_SMOOTH, v -> AIM_SMOOTH = (float) v, x, y + 48));
+                          addDrawableChild(new Slide("Speed", 1, 180, AIM_SPEED, v -> AIM_SPEED = (float) v, x, y + 72));
+                      } else {
+                          addDrawableChild(new Slide("Reach", 2, 6, TRIG_REACH, v -> TRIG_REACH = v, x, y));
+                          addDrawableChild(new Slide("Delay", 100, 700, TRIG_DELAY, v -> TRIG_DELAY = v, x, y + 24));
+                          addDrawableChild(new Slide("CPS", 1, 20, TRIG_CPS, v -> TRIG_CPS = v, x, y + 48));
+                          addDrawableChild(new Slide("Charge", 0.5, 1, TRIG_CHARGE, v -> TRIG_CHARGE = (float) v, x, y + 72));
+                      }
+                      addDrawableChild(ButtonWidget.builder(Text.literal("Geri"), b -> client.setScreen(new Gui(0)))
+                          .dimensions(x, y + 100, 200, 20).build());
+                  }
+
+                  @Override
+                  public void render(DrawContext ctx, int mx, int my, float delta) {
+                      renderBackground(ctx);
+                      String[] titles = {"deniswV3", "Aura", "Aim Assist", "TriggerBot"};
+                      ctx.drawCenteredTextWithShadow(textRenderer, titles[page], width / 2, height / 2 - 80, 0xFFFFFFFF);
+                      super.render(ctx, mx, my, delta);
+                  }
+              }
+
+              static class Slide extends SliderWidget {
+                  final String name; final double min, max; final DoubleConsumer set;
+
+                  Slide(String name, double min, double max, double val, DoubleConsumer set, int x, int y) {
+                      super(x, y, 200, 20, Text.empty(), (val - min) / (max - min));
+                      this.name = name; this.min = min; this.max = max; this.set = set;
+                      updateMessage();
+                  }
+
+                  double current() { return Math.round((min + value * (max - min)) * 100) / 100.0; }
+
+                  @Override protected void updateMessage() { setMessage(Text.literal(name + ": " + current())); }
+
+                  @Override protected void applyValue() { set.accept(current()); }
+              }
+          }
+          EOF
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deniswv3-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
